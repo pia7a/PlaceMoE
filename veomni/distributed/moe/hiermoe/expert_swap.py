@@ -7669,6 +7669,8 @@ class ExpertSwapManager:
         local_assignment_packed_rows: list[torch.Tensor] = []
         local_timing_rows: list[tuple[float, ...]] = []
         local_expert_token_rows: list[torch.Tensor] = []
+        row_layer_indices: list[int] = []
+        row_call_indices: list[int] = []
         layer_row_ranges: list[tuple[GreedyCommunicationPlanner, int, int]] = []
         row_start = 0
         communication_event_names = (
@@ -7683,7 +7685,7 @@ class ExpertSwapManager:
             if int(self.hierarchy.selected_dim) == 3
             else ("stage1_a2a", "stage2_a2a", "combine_stage2_a2a", "combine_stage1_a2a")
         )
-        for layer in ordered_layers:
+        for layer_index, layer in enumerate(ordered_layers):
             timings = [timing for timing in layer.cost_model_timings if int(timing.step) == int(step)]
             if not all(
                 timing.dispatch_start.elapsed_time(timing.dispatch_end) >= 0.0
@@ -7713,7 +7715,7 @@ class ExpertSwapManager:
                 )
             local_packed_rows.append(packed)
             local_assignment_packed_rows.append(assignment_packed)
-            for timing in timings:
+            for call_index, timing in enumerate(timings):
                 stage_times = [-1.0 for _ in communication_event_names]
                 if timing.communication_events is not None and all(
                     name in timing.communication_events for name in communication_event_names
@@ -7732,6 +7734,8 @@ class ExpertSwapManager:
                     )
                 )
                 local_expert_token_rows.append(timing.local_expert_token_counts.to(dtype=torch.float32))
+                row_layer_indices.append(layer_index)
+                row_call_indices.append(call_index)
             row_end = row_start + len(timings)
             layer_row_ranges.append((planner, row_start, row_end))
             row_start = row_end
@@ -7828,6 +7832,11 @@ class ExpertSwapManager:
             stage_timings.max(dim=0).values if raw_a2a_available else torch.empty((0, 0), device=common_device)
         )
         actual_raw_a2a = actual_stage_a2a.sum(dim=1) if raw_a2a_available else torch.empty((0,), device=common_device)
+        source_destination_assignments = source_assignment_packed[:, :, : self.ep_size].sum(dim=0)
+        destination_assignments = gathered_timings[:, :, 2].transpose(0, 1)
+        destination_assignment_deltas = (source_destination_assignments - destination_assignments).abs()
+        source_assignment_totals = source_destination_assignments.sum(dim=1)
+        destination_assignment_totals = destination_assignments.sum(dim=1)
         return {
             "sample_count": row_start,
             "compute_fit_sample_count": int(self.ep_size * row_start),
@@ -7849,6 +7858,24 @@ class ExpertSwapManager:
             "actual_raw_a2a_ms": actual_raw_a2a.detach().cpu().tolist(),
             "actual_stage_a2a_ms": actual_stage_a2a.detach().cpu().tolist(),
             "actual_stage_a2a_names": list(communication_event_names),
+            "sample_alignment": {
+                "ep_size": int(self.ep_size),
+                "row_count_per_rank": int(row_start),
+                "layer_keys": [layer.key for layer in ordered_layers],
+                "row_layer_indices": row_layer_indices,
+                "row_call_indices": row_call_indices,
+                "source_assignment_totals": source_assignment_totals.detach().cpu().tolist(),
+                "destination_assignment_totals": destination_assignment_totals.detach().cpu().tolist(),
+                "destination_rank_mismatch_counts": (destination_assignment_deltas > 0.5)
+                .sum(dim=1)
+                .detach()
+                .cpu()
+                .tolist(),
+                "destination_rank_max_abs_deltas": destination_assignment_deltas.max(dim=1)
+                .values.detach()
+                .cpu()
+                .tolist(),
+            },
             "paired_expert_token_counts": gathered_expert_tokens.reshape(-1, gathered_expert_tokens.shape[-1])
             .detach()
             .cpu()
@@ -8138,6 +8165,7 @@ class ExpertSwapManager:
                 }
                 for name, values in traffic_features.items()
             },
+            "sample_alignment": observations.get("sample_alignment", {"available": False}),
             "elapsed_ms": (time.perf_counter() - started) * 1000.0,
         }
         if _EXPORT_COST_MODEL_SAMPLES:

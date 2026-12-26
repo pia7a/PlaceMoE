@@ -38,8 +38,20 @@ def _report(step: int, *, communication_scale: float = 1.0) -> dict:
             "peak_assignments": peak_assignments,
             "actual_stage1_a2a_ms": [0.6 * value for value in communication],
             "actual_stage2_a2a_ms": [0.4 * value for value in communication],
+            "paired_expert_token_counts": [[2.0, 3.0], [10.0, 7.0], [3.0, 5.0], [20.0, 1.0]],
             "paired_assignments": paired_assignments,
             "paired_compute_ms": paired_compute,
+        },
+        "sample_alignment": {
+            "ep_size": 4,
+            "row_count_per_rank": 4,
+            "layer_keys": ["model.layers.0.mlp"],
+            "row_layer_indices": [0, 0, 0, 0],
+            "row_call_indices": [0, 1, 2, 3],
+            "source_assignment_totals": [20.0, 36.0, 24.0, 52.0],
+            "destination_assignment_totals": [20.0, 36.0, 24.0, 52.0],
+            "destination_rank_mismatch_counts": [0, 0, 0, 0],
+            "destination_rank_max_abs_deltas": [0.0, 0.0, 0.0, 0.0],
         },
         "sample_data": {
             "network_joint": {
@@ -125,6 +137,7 @@ def _runtime_model() -> dict:
             "ep_size": 4,
             "ranks_per_node": 2,
             "hierarchy_group_sizes": [2, 4],
+            "message_bytes_requested": [4, 10, 20, 50],
         },
         "inter": [{"alpha": 0.0, "beta": 2.0}],
         "intra": {"alpha": 0.0, "beta": 1.0},
@@ -218,6 +231,19 @@ def test_builds_scoped_accepted_artifact_from_fit_and_held_out_steps(tmp_path) -
         "joint": True,
     }
     assert artifact["held_out_validation"]["basis"].startswith("serialized variable-cost")
+    context = artifact["held_out_validation"]["diagnostic_context"]
+    assert context["gate_effect"] == "none"
+    assert context["fit_step"]["step"] == 2
+    assert context["fit_step"]["communication"]["feature_matrix"]["full_rank"] is True
+    assert context["compute"]["raw_affine"]["mape_percent"] == pytest.approx(0.0)
+    assert context["compute"]["serialized_variable"]["zero_truth_sample_count"] == 0
+    assert context["compute"]["feature_target_pearson"]["paired_assignments"] == pytest.approx(1.0)
+    assert context["sample_alignment"]["expert_count_sums"]["mismatch_sample_count"] == 0
+    assert context["sample_alignment"]["route_assignment_conservation"]["mismatch_sample_count"] == 0
+    assert context["sample_alignment"]["destination_rank_assignment_alignment"]["mismatch_sample_count"] == 0
+    assert context["runtime_message_coverage"]["stage1"]["outside_requested_range_sample_count"] == 0
+    assert context["runtime_message_coverage"]["stage2"]["outside_requested_range_sample_count"] == 0
+    assert context["signals"]["validation_feature_outside_fit_range_sample_count"] == 0
 
 
 def test_rejects_artifact_when_held_out_error_exceeds_threshold(tmp_path) -> None:
@@ -239,6 +265,87 @@ def test_rejects_artifact_when_held_out_error_exceeds_threshold(tmp_path) -> Non
 
     assert artifact["status"] == "rejected"
     assert artifact["held_out_validation"]["checks"]["communication"] is False
+    context = artifact["held_out_validation"]["diagnostic_context"]
+    assert context["signals"]["communication_raw_affine_r_squared_negative"] is True
+    assert context["trainer_validation_reports"][0]["step"] == 3
+
+
+def test_reports_alignment_mismatches_without_changing_gate_result(tmp_path) -> None:
+    validation = _report(3)
+    validation["offline_scorer_samples"]["paired_expert_token_counts"][0][0] += 1.0
+    validation["sample_alignment"]["source_assignment_totals"][0] += 2.0
+    validation["sample_alignment"]["destination_rank_mismatch_counts"][0] = 1
+    validation["sample_alignment"]["destination_rank_max_abs_deltas"][0] = 2.0
+
+    artifact = build_planner_calibration_artifact(
+        training_config=_config(),
+        runtime_perf_model=_runtime_model(),
+        runtime_perf_model_sha256="runtime-sha",
+        training_log_text=_training_log(_report(2), validation),
+        training_log_sha256="training-sha",
+        phase_timing_summaries=_phase_summaries(tmp_path),
+        ranks_per_node=2,
+        schedule=ModelCalibrationSchedule(validation_steps=1),
+    )
+
+    assert artifact["status"] == "accepted"
+    context = artifact["held_out_validation"]["diagnostic_context"]
+    assert context["gate_effect"] == "none"
+    assert context["sample_alignment"]["expert_count_sums"]["mismatch_sample_count"] == 1
+    assert context["sample_alignment"]["route_assignment_conservation"]["mismatch_sample_count"] == 1
+    assert context["sample_alignment"]["destination_rank_assignment_alignment"]["mismatch_sample_count"] == 1
+    mismatch = context["sample_alignment"]["per_step"][0]["destination_rank_alignment"]["mismatch_examples"][0]
+    assert mismatch["layer_key"] == "model.layers.0.mlp"
+    assert mismatch["call_index"] == 0
+    assert context["signals"]["sample_alignment_mismatch"] is True
+
+
+def test_diagnostics_remain_backward_compatible_with_older_reports(tmp_path) -> None:
+    fit = _report(2)
+    validation = _report(3)
+    for report in (fit, validation):
+        report["offline_scorer_samples"].pop("paired_expert_token_counts")
+        report.pop("sample_alignment")
+
+    artifact = build_planner_calibration_artifact(
+        training_config=_config(),
+        runtime_perf_model=_runtime_model(),
+        runtime_perf_model_sha256="runtime-sha",
+        training_log_text=_training_log(fit, validation),
+        training_log_sha256="training-sha",
+        phase_timing_summaries=_phase_summaries(tmp_path),
+        ranks_per_node=2,
+        schedule=ModelCalibrationSchedule(validation_steps=1),
+    )
+
+    assert artifact["status"] == "accepted"
+    alignment = artifact["held_out_validation"]["diagnostic_context"]["sample_alignment"]
+    assert alignment["expert_count_sums"]["available"] is False
+    assert alignment["route_assignment_conservation"]["available"] is False
+    assert alignment["destination_rank_assignment_alignment"]["available"] is False
+
+
+def test_diagnostics_identify_intercept_clamping_as_mape_risk(tmp_path) -> None:
+    validation = _report(3)
+    validation["offline_scorer_samples"]["paired_compute_ms"][0] = 0.25
+
+    artifact = build_planner_calibration_artifact(
+        training_config=_config(),
+        runtime_perf_model=_runtime_model(),
+        runtime_perf_model_sha256="runtime-sha",
+        training_log_text=_training_log(_report(2), validation),
+        training_log_sha256="training-sha",
+        phase_timing_summaries=_phase_summaries(tmp_path),
+        ranks_per_node=2,
+        schedule=ModelCalibrationSchedule(validation_steps=1),
+    )
+
+    context = artifact["held_out_validation"]["diagnostic_context"]
+    variable = context["compute"]["serialized_variable"]
+    assert variable["zero_truth_sample_count"] == 1
+    assert variable["zero_truth_fraction"] == pytest.approx(0.25)
+    assert variable["absolute_percentage_error_percent"]["max"] > 1_000_000.0
+    assert context["signals"]["compute_zero_truth_sample_count"] == 1
 
 
 def test_report_parser_deduplicates_identical_distributed_log_lines() -> None:

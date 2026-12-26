@@ -159,6 +159,33 @@ path currently supports the validated 2-level node-to-rank hierarchy and
 exactly one complete EP group. Keep `MASTER_PORT` and the next 4 ports free for
 torchrun, timing exchange, and preparation coordination.
 
+The output JSON still contains diagnostics when model calibration returns
+`rejected` because a MAPE threshold was exceeded. Inspect them with:
+
+```bash
+jq '.held_out_validation.diagnostic_context | {
+  signals,
+  fit_step,
+  communication,
+  compute,
+  feature_distribution_shift,
+  runtime_message_coverage,
+  sample_alignment
+}' calibration/model_and_topology.json
+```
+
+`sample_alignment.destination_rank_assignment_alignment` compares source-route
+counts with the counts received by every destination EP rank for the same
+layer/call. Any mismatch points first to sample misalignment or inconsistent
+instrumentation. If it passes, compare `raw_affine` with
+`serialized_variable`: a high MAPE only in the latter, together with many
+`zero_truth_sample_count` samples, identifies denominator amplification after
+subtracting the fitted intercept. `feature_distribution_shift`,
+`feature_matrix.full_rank`, and `runtime_message_coverage` identify held-out
+distribution drift, degenerate features, and insufficient runtime message-size
+coverage respectively. These diagnostic fields do not affect fitting or the
+accepted/rejected decision.
+
 ## 4. Validate before launch
 
 Run the deployment doctor on every node:

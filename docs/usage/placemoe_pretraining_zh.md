@@ -147,6 +147,28 @@ MASTER_ADDR=192.168.0.10 MASTER_PORT=29502 \
 层级，并要求任务恰好包含一个完整 EP group。为 torchrun、timing exchange 和
 准备协调保留 `MASTER_PORT` 及其后续 4 个端口。
 
+即使模型校准因 MAPE 超限而返回 `rejected`，输出 JSON 仍会写入诊断信息。可用：
+
+```bash
+jq '.held_out_validation.diagnostic_context | {
+  signals,
+  fit_step,
+  communication,
+  compute,
+  feature_distribution_shift,
+  runtime_message_coverage,
+  sample_alignment
+}' calibration/model_and_topology.json
+```
+
+`sample_alignment.destination_rank_assignment_alignment` 检查同一 layer/call 的
+源路由计数与各目标 EP rank 实收计数；任何 mismatch 都优先指向采样错位或插桩
+不一致。若它通过，则比较 `raw_affine` 与 `serialized_variable`：只有后者 MAPE
+异常且 `zero_truth_sample_count` 很大时，误差主要来自扣除截距后接近零的分母。
+`feature_distribution_shift`、`feature_matrix.full_rank` 和
+`runtime_message_coverage` 分别用于发现拟合/验证分布漂移、退化特征和 runtime
+消息尺寸覆盖不足。这些诊断字段不参与系数拟合或 accepted/rejected 判定。
+
 ## 4. 启动前验证
 
 在每个节点运行部署检查：

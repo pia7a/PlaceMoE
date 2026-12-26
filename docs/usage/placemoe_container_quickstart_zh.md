@@ -253,16 +253,16 @@ PlaceMoE 使用两类校准：
 ```bash
 # 节点 0
 NNODES=2 NODE_RANK=0 NPROC_PER_NODE=8 \
-MASTER_ADDR=192.168.0.10 MASTER_PORT=29501 \
+MASTER_ADDR=192.168.0.55 MASTER_PORT=29501 \
   placemoe prepare \
-  --config /workspace/configs/my_train.yaml \
+  --config /workspace/configs/qwen3vl_ep16_placemoe.yaml \
   --entrypoint tasks/train_vlm.py
 
 # 节点 1
 NNODES=2 NODE_RANK=1 NPROC_PER_NODE=8 \
-MASTER_ADDR=192.168.0.10 MASTER_PORT=29501 \
+MASTER_ADDR=192.168.0.55 MASTER_PORT=29501 \
   placemoe prepare \
-  --config /workspace/configs/my_train.yaml \
+  --config /workspace/configs/qwen3vl_ep16_placemoe.yaml \
   --entrypoint tasks/train_vlm.py
 ```
 
